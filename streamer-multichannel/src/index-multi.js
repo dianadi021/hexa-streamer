@@ -47,6 +47,22 @@ const config = {
   // Kalau reconnect makan waktu lebih lama dari ini (ms), alert dikasih
   // level "warning" karena ini kandidat kuat broadcast YouTube ke-end.
   reconnectAlertThresholdMs: parseInt(process.env.RECONNECT_ALERT_THRESHOLD_MS) || 15000,
+
+  // ---- Auto-Revive (YouTube Data API) ----
+  // Kalau broadcast YouTube sudah ke-end, reconnect RTMP biasa tidak akan
+  // pernah berhasil (stream key ditolak). Opsi ini memakai OAuth credentials
+  // (sudah ada di .env) untuk menghidupkan ulang broadcast via API, jadi
+  // tidak perlu lagi buka YouTube Studio saat stream putus.
+  youtubeClientId: process.env.YOUTUBE_CLIENT_ID || '',
+  youtubeClientSecret: process.env.YOUTUBE_CLIENT_SECRET || '',
+  youtubeRefreshToken: process.env.YOUTUBE_REFRESH_TOKEN || '',
+  autoRevive: (process.env.AUTO_REVIVE || 'true') === 'true',
+  reviveTitle: process.env.REVIVE_TITLE || `${process.env.CHANNEL_NAME || 'Hexa'} Live Stream`,
+  // Berapa kali reconnect RTMP gagal sebelum auto-revive dipanggil.
+  reviveAfterFailures: parseInt(process.env.REVIVE_AFTER_FAILURES) || 2,
+  // Timeout socket ffmpeg (ms). Kalau koneksi ke YouTube diam/hang (sering
+  // terjadi tiap 3-6 jam), ffmpeg abort sendiri dan retry beneran terpicu.
+  ffmpegTimeout: parseInt(process.env.FFMPEG_TIMEOUT_MS) || 15000,
 };
 
 const telegramEnabled = !!(config.telegramBotToken && config.telegramChatId);
@@ -92,6 +108,17 @@ if (mediaFiles.length === 0) {
 
 log(`📋 Media Files: ${mediaFiles.length} files`);
 mediaFiles.forEach(f => log(`   - ${f}`));
+
+// Log auto-revive status
+if (config.autoRevive) {
+  if (config.youtubeClientId && config.youtubeClientSecret && config.youtubeRefreshToken) {
+    log(`🔄 Auto-revive: AKTIF (credentials OAuth lengkap)`);
+  } else {
+    log(`⚠️ Auto-revive: NONAKTIF (OAuth credentials tidak lengkap, tambah YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN di .env)`);
+  }
+} else {
+  log(`⚠️ Auto-revive: NONAKTIF (set AUTO_REVIVE=true di .env untuk aktifkan)`);
+}
 
 // ============================================
 // CACHE CHECK FUNCTIONS
@@ -233,6 +260,115 @@ async function sendTelegramAlert(message) {
 }
 
 // ============================================
+// AUTO-REVIVE (YouTube Data API)
+// ============================================
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+let consecutiveFailures = 0;
+
+async function getYouTubeAccessToken() {
+  if (!config.youtubeClientId || !config.youtubeClientSecret || !config.youtubeRefreshToken) {
+    throw new Error('OAuth credentials missing');
+  }
+  const params = new URLSearchParams({
+    client_id: config.youtubeClientId,
+    client_secret: config.youtubeClientSecret,
+    refresh_token: config.youtubeRefreshToken,
+    grant_type: 'refresh_token'
+  });
+  const res = await axios.post('https://oauth2.googleapis.com/token', params, { timeout: 15000 });
+  return res.data.access_token;
+}
+
+async function ensureBroadcastLive() {
+  if (!config.autoRevive) return false;
+  try {
+    const token = await getYouTubeAccessToken();
+    const headers = { Authorization: `Bearer ${token}` };
+
+    // Cari liveStream yang pakai stream key ini
+    const streams = await axios.get('https://www.googleapis.com/youtube/v3/liveStreams', {
+      params: { part: 'cdn,id', mine: 'true' },
+      headers, timeout: 15000
+    });
+    let streamId = null;
+    for (const s of streams.data.items || []) {
+      if (s.cdn && s.cdn.ingestionInfo && s.cdn.ingestionInfo.streamName === config.streamKey) {
+        streamId = s.id; break;
+      }
+    }
+    if (!streamId) {
+      log('⚠️ Auto-revive: stream key tidak ditemukan di akun YouTube (tidak bisa auto-create stream key)');
+      return false;
+    }
+
+    // Cari broadcast yang terikat ke streamId ini
+    const bcasts = await axios.get('https://www.googleapis.com/youtube/v3/liveBroadcasts', {
+      params: { part: 'id,status,contentDetails', mine: 'true' },
+      headers, timeout: 15000
+    });
+    let broadcast = null;
+    for (const b of bcasts.data.items || []) {
+      if (b.contentDetails && b.contentDetails.boundStreamId === streamId) {
+        broadcast = b; break;
+      }
+    }
+
+    // Kalau broadcast masih live/testing, cukup reconnect RTMP
+    if (broadcast && (broadcast.status.lifeCycleStatus === 'live' || broadcast.status.lifeCycleStatus === 'testing')) {
+      log('✅ Broadcast masih live/testing, reconnect RTMP saja');
+      return true;
+    }
+
+    let broadcastId;
+    if (broadcast && broadcast.status.lifeCycleStatus === 'ready') {
+      // Sudah ada scheduled, tinggal transition ke live
+      broadcastId = broadcast.id;
+    } else {
+      // Broadcast completed/tidak ada -> delete lama (kalau ada) + buat baru
+      if (broadcast) {
+        log(`🗑️ Menghapus broadcast lama (${broadcast.id}, status: ${broadcast.status.lifeCycleStatus})`);
+        await axios.delete('https://www.googleapis.com/youtube/v3/liveBroadcasts', {
+          params: { id: broadcast.id }, headers, timeout: 15000
+        });
+      }
+      const created = await axios.post('https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails', {
+        snippet: {
+          title: config.reviveTitle,
+          scheduledStartTime: new Date(Date.now() + 60000).toISOString()
+        },
+        status: {
+          privacyStatus: 'public',
+          selfDeclaredMadeForKids: false
+        },
+        contentDetails: {
+          enableAutoStart: true,
+          enableAutoStop: true
+        }
+      }, { headers, timeout: 15000 });
+      broadcastId = created.data.id;
+
+      // Bind ke stream
+      await axios.post('https://www.googleapis.com/youtube/v3/liveBroadcasts/bind', null, {
+        params: { id: broadcastId, streamId, part: 'snippet,status' },
+        headers, timeout: 15000
+      });
+    }
+
+    // Transition ke live
+    await axios.post('https://www.googleapis.com/youtube/v3/liveBroadcasts/transition', null, {
+      params: { id: broadcastId, broadcastStatus: 'live', part: 'status' },
+      headers, timeout: 15000
+    });
+    log(`✅ Broadcast ${broadcastId} dihidupkan ulang via API`);
+    return true;
+  } catch (e) {
+    log(`❌ Auto-revive gagal: ${e.message}`);
+    return false;
+  }
+}
+
+// ============================================
 // PROBE FILE (cek codec/resolusi/fps asli file)
 // Dipakai untuk memutuskan apakah bisa "-c copy" (hemat CPU total)
 // atau harus re-encode.
@@ -348,6 +484,7 @@ function buildFfmpegArgs(filePath, mode, outputUrl) {
     '-r', String(config.fps),
     '-g', String(config.fps * 2),
     '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+    '-rw_timeout', `${config.ffmpegTimeout}`, // timeout socket write (ms)
     '-f', 'flv', outputUrl
   ];
 }
@@ -419,15 +556,14 @@ async function streamFile(filePath) {
     }
   });
 
-  ffmpeg.on('close', (code) => {
+  ffmpeg.on('close', async (code) => {
     if (code === 0) {
       log('✅ Stream finished successfully');
       log('🔄 Restarting stream...');
       setTimeout(() => getNextFile(), 2000);
     } else {
       log(`❌ FFmpeg exited with code ${code}`);
-      log('🔄 Retrying in 5 seconds...');
-
+      
       // Catat waktu disconnect (kecuali ini start pertama kali, bukan disconnect beneran)
       if (!isFirstStart) {
         disconnectTimestamp = Date.now();
@@ -437,11 +573,28 @@ async function streamFile(filePath) {
       }
       isFirstStart = false;
 
+      // Increment failure counter
+      consecutiveFailures++;
+      log(`🔁 Reconnect attempt ${consecutiveFailures}/${config.reviveAfterFailures}...`);
+
+      // Kalau gagal melebihi batas, coba auto-revive broadcast via API
+      if (config.autoRevive && consecutiveFailures >= config.reviveAfterFailures) {
+        log(`🚀 Auto-revive: mencoba hidupkan ulang broadcast via YouTube API...`);
+        const revived = await ensureBroadcastLive();
+        if (revived) {
+          sendTelegramAlert(`✅ <b>${config.channelName}</b>: Broadcast berhasil dihidupkan ulang via API. Reconnect akan segera dilanjutkan.`);
+        } else {
+          sendTelegramAlert(`❌ <b>${config.channelName}</b>: Auto-revive gagal. Masih mencoba reconnect RTMP biasa...`);
+        }
+        consecutiveFailures = 0; // Reset setelah revive
+      }
+
+      // Tunggu 5 detik baru coba lagi
       setTimeout(() => streamFile(filePath), 5000);
     }
   });
 
-  ffmpeg.on('error', (err) => {
+  ffmpeg.on('error', async (err) => {
     log(`❌ Process error: ${err.message}`);
     if (err.message.includes('spawn ffmpeg ENOENT')) {
       log('📝 FFmpeg not found! Please install FFmpeg');
@@ -451,6 +604,23 @@ async function streamFile(filePath) {
       `🔴 <b>${config.channelName}</b>: FFmpeg process error: ${err.message}`
     );
     isFirstStart = false;
+
+    // Increment failure counter for spawn errors too
+    consecutiveFailures++;
+    log(`🔁 Reconnect attempt ${consecutiveFailures}/${config.reviveAfterFailures}...`);
+
+    // Auto-revive on spawn errors as well
+    if (config.autoRevive && consecutiveFailures >= config.reviveAfterFailures) {
+      log(`🚀 Auto-revive: mencoba hidupkan ulang broadcast via YouTube API...`);
+      const revived = await ensureBroadcastLive();
+      if (revived) {
+        sendTelegramAlert(`✅ <b>${config.channelName}</b>: Broadcast berhasil dihidupkan ulang via API. Reconnect akan segera dilanjutkan.`);
+      } else {
+        sendTelegramAlert(`❌ <b>${config.channelName}</b>: Auto-revive gagal. Masih mencoba reconnect RTMP biasa...`);
+      }
+      consecutiveFailures = 0; // Reset setelah revive
+    }
+
     setTimeout(() => streamFile(filePath), 10000);
   });
 
@@ -537,6 +707,17 @@ async function getNextFile() {
   }
 
   streamFile(nextFile);
+
+  // Log auto-revive status
+  if (config.autoRevive) {
+    if (config.youtubeClientId && config.youtubeClientSecret && config.youtubeRefreshToken) {
+      log(`🔄 Auto-revive: AKTIF (credentials OAuth lengkap)`);
+    } else {
+      log(`⚠️ Auto-revive: NONAKTIF (OAuth credentials tidak lengkap, tambah YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN di .env)`);
+    }
+  } else {
+    log(`⚠️ Auto-revive: NONAKTIF (set AUTO_REVIVE=true di .env untuk aktifkan)`);
+  }
 }
 
 // ============================================
