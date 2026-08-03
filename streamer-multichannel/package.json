@@ -1,0 +1,16 @@
+{
+  "name": "streamhub-streamer",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node src/index-multi.js",
+    "start:offline": "node src/index-offlinefile.js",
+    "dev": "nodemon src/index-multi.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.6.1",
+    "axios": "^1.6.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  }
+}

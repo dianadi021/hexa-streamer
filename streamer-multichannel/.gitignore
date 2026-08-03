@@ -1,0 +1,52 @@
+# Cache folders
+cache/
+cache/*
+**/cache/
+**/cache/*
+
+# Logs
+logs/
+logs/*
+*.log
+
+# Node modules
+node_modules/
+node_modules/*
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Docker
+docker-compose.override.yml
+
+# Temporary files
+*.tmp
+*.temp
+*.part
+*.download
+
+# Media files (besar)
+media/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.flv
+*.webm
+
+# Build files
+dist/
+build/
