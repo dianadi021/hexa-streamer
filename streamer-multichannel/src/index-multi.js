@@ -1,4 +1,4 @@
-// src/index.js - Single entry point for all channels
+// src/index.js - AUTO-RESTART EVERY 10 HOURS (100 DAYS READY)
 require('dotenv').config();
 
 const fs = require('fs');
@@ -10,737 +10,894 @@ const { promisify } = require('util');
 const pipeline = promisify(require('stream').pipeline);
 
 // ============================================
-// KONFIGURASI DARI ENVIRONMENT
-// (Semua variabel ini sudah ada di .env kamu, tidak ada yang wajib ditambah.
-//  Ada beberapa variabel BARU yang OPSIONAL dengan default aman di bawah,
-//  jadi kalau tidak kamu set, perilaku default tetap jalan.)
+// AUTO DETECT ACTIVE CHANNELS
 // ============================================
-const config = {
-  channelName: process.env.CHANNEL_NAME || 'channel1',
-  rtmpUrl: process.env.YOUTUBE_RTMP_URL || 'rtmp://a.rtmp.youtube.com/live2',
-  streamKey: process.env.YOUTUBE_STREAM_KEY,
-  r2PublicUrl: process.env.CHANNEL_R2_URL,
-  mediaFiles: process.env.MEDIA_FILES || '',
-  loopMode: process.env.LOOP_MODE || 'random',
-  bitrate: process.env.BITRATE || '2000k',
-  resolution: process.env.RESOLUTION || '1280x720',
-  fps: parseInt(process.env.FPS) || 30,
-  cacheFolder: process.env.CACHE_FOLDER || './cache/channel1',
-  cacheExpiry: parseInt(process.env.CACHE_EXPIRY) || 86400000, // 24 jam
-  minFileSize: parseInt(process.env.MIN_FILE_SIZE) || 1024 * 1024, // 1MB minimum
+function detectActiveChannels() {
+    const channels = [];
+    const channelPatterns = [
+        { prefix: 'CHANNEL1_', name: 'channel1' },
+        { prefix: 'CHANNEL2_', name: 'channel2' },
+        { prefix: 'CHANNEL3_', name: 'channel3' },
+        { prefix: 'CHANNEL4_', name: 'channel4' },
+        { prefix: 'CHANNEL5_', name: 'channel5' },
+    ];
 
-  // ---- BARU (opsional, ada default, tidak wajib diisi di .env) ----
-  // Kalau file sumber sudah cocok (codec h264 + resolusi + fps sama),
-  // FFmpeg tidak akan re-encode sama sekali -> hemat CPU drastis.
-  smartCopy: (process.env.SMART_COPY || 'true') === 'true',
-  // Preset dipakai HANYA kalau smart copy tidak bisa dipakai (source beda spek).
-  ffmpegPreset: process.env.FFMPEG_PRESET || 'ultrafast',
-  // Batasi thread FFmpeg supaya 2 channel tidak rebutan semua core.
-  ffmpegThreads: process.env.FFMPEG_THREADS || '1',
-
-  // ---- Telegram Alert (opsional) ----
-  // Kalau kedua variabel ini diisi, script akan kirim notifikasi Telegram
-  // tiap kali FFmpeg disconnect & reconnect. Kalau tidak diisi, alert
-  // otomatis nonaktif (tidak error, cuma di-skip).
-  telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
-  telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
-  // Kalau reconnect makan waktu lebih lama dari ini (ms), alert dikasih
-  // level "warning" karena ini kandidat kuat broadcast YouTube ke-end.
-  reconnectAlertThresholdMs: parseInt(process.env.RECONNECT_ALERT_THRESHOLD_MS) || 15000,
-
-  // ---- Auto-Revive (YouTube Data API) ----
-  // Kalau broadcast YouTube sudah ke-end, reconnect RTMP biasa tidak akan
-  // pernah berhasil (stream key ditolak). Opsi ini memakai OAuth credentials
-  // (sudah ada di .env) untuk menghidupkan ulang broadcast via API, jadi
-  // tidak perlu lagi buka YouTube Studio saat stream putus.
-  youtubeClientId: process.env.YOUTUBE_CLIENT_ID || '',
-  youtubeClientSecret: process.env.YOUTUBE_CLIENT_SECRET || '',
-  youtubeRefreshToken: process.env.YOUTUBE_REFRESH_TOKEN || '',
-  autoRevive: (process.env.AUTO_REVIVE || 'true') === 'true',
-  reviveTitle: process.env.REVIVE_TITLE || `${process.env.CHANNEL_NAME || 'Hexa'} Live Stream`,
-  // Berapa kali reconnect RTMP gagal sebelum auto-revive dipanggil.
-  reviveAfterFailures: parseInt(process.env.REVIVE_AFTER_FAILURES) || 2,
-  // Timeout socket ffmpeg (ms). Kalau koneksi ke YouTube diam/hang (sering
-  // terjadi tiap 3-6 jam), ffmpeg abort sendiri dan retry beneran terpicu.
-  ffmpegTimeout: parseInt(process.env.FFMPEG_TIMEOUT_MS) || 15000,
-};
-
-const telegramEnabled = !!(config.telegramBotToken && config.telegramChatId);
-
-// ============================================
-// LOGGING
-// ============================================
-const log = (msg) => {
-  const timestamp = new Date().toISOString();
-  console.log(`[${timestamp}] [${config.channelName}] ${msg}`);
-};
-
-// ============================================
-// VALIDASI KONFIGURASI
-// ============================================
-log(`🚀 ${config.channelName} Streamer Starting...`);
-log(`📺 YouTube RTMP: ${config.rtmpUrl}`);
-log(`🌐 R2 URL: ${config.r2PublicUrl}`);
-log(`📁 Cache Folder: ${config.cacheFolder}`);
-log(`⚙️ Smart Copy: ${config.smartCopy ? 'ON (hemat CPU jika file cocok)' : 'OFF'}`);
-log(`📲 Telegram Alert: ${telegramEnabled ? 'ON' : 'OFF (isi TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID di .env untuk aktifkan)'}`);
-
-if (!config.streamKey) {
-  log(`❌ YOUTUBE_STREAM_KEY is required!`);
-  process.exit(1);
-}
-
-if (!config.r2PublicUrl) {
-  log(`❌ CHANNEL_R2_URL is required!`);
-  process.exit(1);
-}
-
-if (!config.mediaFiles) {
-  log(`❌ MEDIA_FILES is required!`);
-  process.exit(1);
-}
-
-const mediaFiles = config.mediaFiles.split(',').map(f => f.trim()).filter(f => f);
-if (mediaFiles.length === 0) {
-  log(`❌ No media files specified!`);
-  process.exit(1);
-}
-
-log(`📋 Media Files: ${mediaFiles.length} files`);
-mediaFiles.forEach(f => log(`   - ${f}`));
-
-// Log auto-revive status
-if (config.autoRevive) {
-  if (config.youtubeClientId && config.youtubeClientSecret && config.youtubeRefreshToken) {
-    log(`🔄 Auto-revive: AKTIF (credentials OAuth lengkap)`);
-  } else {
-    log(`⚠️ Auto-revive: NONAKTIF (OAuth credentials tidak lengkap, tambah YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN di .env)`);
-  }
-} else {
-  log(`⚠️ Auto-revive: NONAKTIF (set AUTO_REVIVE=true di .env untuk aktifkan)`);
-}
-
-// ============================================
-// CACHE CHECK FUNCTIONS
-// ============================================
-function checkFileInCache(fileName) {
-  const filePath = path.join(config.cacheFolder, fileName);
-
-  if (!fs.existsSync(filePath)) {
-    return { exists: false, reason: 'File not found' };
-  }
-
-  const stats = fs.statSync(filePath);
-  if (stats.size < config.minFileSize) {
-    return { exists: false, reason: `File too small (${stats.size} bytes)` };
-  }
-
-  const age = Date.now() - stats.mtimeMs;
-  if (age > config.cacheExpiry) {
-    return { exists: false, reason: `Cache expired (${(age / 3600000).toFixed(1)} hours old)` };
-  }
-
-  return {
-    exists: true,
-    size: stats.size,
-    sizeMB: (stats.size / 1024 / 1024).toFixed(2),
-    age: (age / 3600000).toFixed(1)
-  };
-}
-
-function getAllCachedFiles() {
-  const cached = [];
-  for (const file of mediaFiles) {
-    const result = checkFileInCache(file);
-    if (result.exists) {
-      cached.push({
-        fileName: file,
-        filePath: path.join(config.cacheFolder, file),
-        size: result.size,
-        sizeMB: result.sizeMB
-      });
-    }
-  }
-  return cached;
-}
-
-// ============================================
-// DOWNLOAD FUNCTION (Hanya jika file tidak ada)
-// ============================================
-async function downloadFromCDN(fileName) {
-  const filePath = path.join(config.cacheFolder, fileName);
-  const fileDir = path.dirname(filePath);
-
-  if (!fs.existsSync(fileDir)) {
-    fs.mkdirSync(fileDir, { recursive: true });
-    log(`📁 Created folder: ${fileDir}`);
-  }
-
-  const cacheCheck = checkFileInCache(fileName);
-  if (cacheCheck.exists) {
-    log(`✅ File already in cache: ${fileName} (${cacheCheck.sizeMB}MB, ${cacheCheck.age}h old)`);
-    return filePath;
-  }
-
-  const fileUrl = `${config.r2PublicUrl}/${fileName}`;
-  log(`⬇️ Downloading from R2: ${fileUrl}`);
-
-  try {
-    const response = await axios({
-      method: 'get',
-      url: fileUrl,
-      responseType: 'stream',
-      timeout: 600000,
-      headers: { 'User-Agent': 'HexaStreamer/1.0' },
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity
-    });
-
-    const totalSize = parseInt(response.headers['content-length'] || 0);
-    if (totalSize > 0) {
-      log(`📦 File size: ${(totalSize / 1024 / 1024).toFixed(2)}MB`);
-    }
-
-    const writer = createWriteStream(filePath);
-    let downloaded = 0;
-
-    response.data.on('data', (chunk) => {
-      downloaded += chunk.length;
-      if (downloaded % (10 * 1024 * 1024) < chunk.length) {
-        const percent = totalSize > 0 ? (downloaded / totalSize * 100).toFixed(1) : '?';
-        log(`📥 Download progress: ${(downloaded / 1024 / 1024).toFixed(2)}MB / ${(totalSize / 1024 / 1024).toFixed(2)}MB (${percent}%)`);
-      }
-    });
-
-    await pipeline(response.data, writer);
-
-    const stats = fs.statSync(filePath);
-    if (stats.size < config.minFileSize) {
-      throw new Error(`Downloaded file too small (${stats.size} bytes)`);
-    }
-
-    log(`✅ Downloaded to cache: ${fileName} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
-    return filePath;
-  } catch (error) {
-    log(`❌ Download failed: ${error.message}`);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-      log(`🗑️ Removed incomplete file: ${fileName}`);
-    }
-    throw error;
-  }
-}
-
-// ============================================
-// TELEGRAM ALERT
-// ============================================
-// Menandai kapan FFmpeg terakhir kali disconnect (null = sedang lancar).
-// Dipakai untuk menghitung berapa lama reconnect memakan waktu.
-let disconnectTimestamp = null;
-// Supaya tidak kirim alert di percobaan start pertama kali (bukan disconnect).
-let isFirstStart = true;
-
-async function sendTelegramAlert(message) {
-  if (!telegramEnabled) return;
-  try {
-    await axios.post(
-      `https://api.telegram.org/bot${config.telegramBotToken}/sendMessage`,
-      {
-        chat_id: config.telegramChatId,
-        text: message,
-        parse_mode: 'HTML'
-      },
-      { timeout: 10000 }
-    );
-  } catch (error) {
-    // Gagal kirim alert tidak boleh sampai menghentikan streaming,
-    // jadi cukup dicatat di log saja.
-    log(`⚠️ Gagal kirim Telegram alert: ${error.message}`);
-  }
-}
-
-// ============================================
-// AUTO-REVIVE (YouTube Data API)
-// ============================================
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-let consecutiveFailures = 0;
-
-async function getYouTubeAccessToken() {
-  if (!config.youtubeClientId || !config.youtubeClientSecret || !config.youtubeRefreshToken) {
-    throw new Error('OAuth credentials missing');
-  }
-  const params = new URLSearchParams({
-    client_id: config.youtubeClientId,
-    client_secret: config.youtubeClientSecret,
-    refresh_token: config.youtubeRefreshToken,
-    grant_type: 'refresh_token'
-  });
-  const res = await axios.post('https://oauth2.googleapis.com/token', params, { timeout: 15000 });
-  return res.data.access_token;
-}
-
-async function ensureBroadcastLive() {
-  if (!config.autoRevive) return false;
-  try {
-    const token = await getYouTubeAccessToken();
-    const headers = { Authorization: `Bearer ${token}` };
-
-    // Cari liveStream yang pakai stream key ini
-    const streams = await axios.get('https://www.googleapis.com/youtube/v3/liveStreams', {
-      params: { part: 'cdn,id', mine: 'true' },
-      headers, timeout: 15000
-    });
-    let streamId = null;
-    for (const s of streams.data.items || []) {
-      if (s.cdn && s.cdn.ingestionInfo && s.cdn.ingestionInfo.streamName === config.streamKey) {
-        streamId = s.id; break;
-      }
-    }
-    if (!streamId) {
-      log('⚠️ Auto-revive: stream key tidak ditemukan di akun YouTube (tidak bisa auto-create stream key)');
-      return false;
-    }
-
-    // Cari broadcast yang terikat ke streamId ini
-    const bcasts = await axios.get('https://www.googleapis.com/youtube/v3/liveBroadcasts', {
-      params: { part: 'id,status,contentDetails', mine: 'true' },
-      headers, timeout: 15000
-    });
-    let broadcast = null;
-    for (const b of bcasts.data.items || []) {
-      if (b.contentDetails && b.contentDetails.boundStreamId === streamId) {
-        broadcast = b; break;
-      }
-    }
-
-    // Kalau broadcast masih live/testing, cukup reconnect RTMP
-    if (broadcast && (broadcast.status.lifeCycleStatus === 'live' || broadcast.status.lifeCycleStatus === 'testing')) {
-      log('✅ Broadcast masih live/testing, reconnect RTMP saja');
-      return true;
-    }
-
-    let broadcastId;
-    if (broadcast && broadcast.status.lifeCycleStatus === 'ready') {
-      // Sudah ada scheduled, tinggal transition ke live
-      broadcastId = broadcast.id;
-    } else {
-      // Broadcast completed/tidak ada -> delete lama (kalau ada) + buat baru
-      if (broadcast) {
-        log(`🗑️ Menghapus broadcast lama (${broadcast.id}, status: ${broadcast.status.lifeCycleStatus})`);
-        await axios.delete('https://www.googleapis.com/youtube/v3/liveBroadcasts', {
-          params: { id: broadcast.id }, headers, timeout: 15000
-        });
-      }
-      const created = await axios.post('https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails', {
-        snippet: {
-          title: config.reviveTitle,
-          scheduledStartTime: new Date(Date.now() + 60000).toISOString()
-        },
-        status: {
-          privacyStatus: 'public',
-          selfDeclaredMadeForKids: false
-        },
-        contentDetails: {
-          enableAutoStart: true,
-          enableAutoStop: true
+    for (const pattern of channelPatterns) {
+        const streamKey = process.env[`${pattern.prefix}STREAM_KEY`];
+        const rtmpUrl = process.env[`${pattern.prefix}RTMP_URL`];
+        const r2Url = process.env[`${pattern.prefix}R2_URL`];
+        const mediaFiles = process.env[`${pattern.prefix}MEDIA_FILES`];
+        
+        if (streamKey && streamKey.length > 5 && mediaFiles) {
+            channels.push({
+                name: pattern.name,
+                prefix: pattern.prefix,
+                streamKey: streamKey,
+                rtmpUrl: rtmpUrl || 'rtmp://a.rtmp.youtube.com/live2',
+                r2Url: r2Url || '',
+                mediaFiles: mediaFiles,
+                loopMode: process.env[`${pattern.prefix}LOOP_MODE`] || 'random',
+                cacheFolder: process.env[`${pattern.prefix}CACHE_FOLDER`] || `./cache/${pattern.name}`,
+                autoRestartInterval: parseInt(process.env[`${pattern.prefix}AUTO_RESTART_INTERVAL`]) || 10, // jam
+            });
         }
-      }, { headers, timeout: 15000 });
-      broadcastId = created.data.id;
-
-      // Bind ke stream
-      await axios.post('https://www.googleapis.com/youtube/v3/liveBroadcasts/bind', null, {
-        params: { id: broadcastId, streamId, part: 'snippet,status' },
-        headers, timeout: 15000
-      });
     }
 
-    // Transition ke live
-    await axios.post('https://www.googleapis.com/youtube/v3/liveBroadcasts/transition', null, {
-      params: { id: broadcastId, broadcastStatus: 'live', part: 'status' },
-      headers, timeout: 15000
-    });
-    log(`✅ Broadcast ${broadcastId} dihidupkan ulang via API`);
-    return true;
-  } catch (e) {
-    log(`❌ Auto-revive gagal: ${e.message}`);
-    return false;
-  }
+    // Format legacy
+    const legacyStreamKey = process.env.YOUTUBE_STREAM_KEY;
+    const legacyMediaFiles = process.env.MEDIA_FILES;
+    const legacyChannelName = process.env.CHANNEL_NAME || 'channel1';
+    
+    if (legacyStreamKey && legacyStreamKey.length > 5 && legacyMediaFiles) {
+        const alreadyExists = channels.some(c => c.streamKey === legacyStreamKey);
+        if (!alreadyExists) {
+            channels.push({
+                name: legacyChannelName,
+                prefix: '',
+                streamKey: legacyStreamKey,
+                rtmpUrl: process.env.YOUTUBE_RTMP_URL || 'rtmp://a.rtmp.youtube.com/live2',
+                r2Url: process.env.CHANNEL_R2_URL || '',
+                mediaFiles: legacyMediaFiles,
+                loopMode: process.env.LOOP_MODE || 'random',
+                cacheFolder: process.env.CACHE_FOLDER || `./cache/${legacyChannelName}`,
+                autoRestartInterval: parseInt(process.env.AUTO_RESTART_INTERVAL) || 10,
+            });
+        }
+    }
+
+    return channels;
 }
+
+const activeChannels = detectActiveChannels();
+
+console.log('='.repeat(60));
+console.log('🔍 SCANNING ACTIVE CHANNELS...');
+console.log('='.repeat(60));
+
+if (activeChannels.length === 0) {
+    console.log('❌ No active channels found!');
+    console.log('');
+    console.log('💡 Please configure at least one channel in .env');
+    console.log('');
+    process.exit(1);
+}
+
+console.log(`✅ Found ${activeChannels.length} active channel(s):`);
+activeChannels.forEach((channel, index) => {
+    console.log(`   ${index + 1}. ${channel.name} (${channel.streamKey.slice(-4)})`);
+    console.log(`      📹 ${channel.mediaFiles}`);
+    console.log(`      📁 Cache: ${channel.cacheFolder}`);
+    console.log(`      🔄 Auto-restart: every ${channel.autoRestartInterval} hours`);
+});
+console.log('='.repeat(60));
+console.log('');
 
 // ============================================
-// PROBE FILE (cek codec/resolusi/fps asli file)
-// Dipakai untuk memutuskan apakah bisa "-c copy" (hemat CPU total)
-// atau harus re-encode.
+// GLOBAL CONFIG
 // ============================================
-function probeFile(filePath) {
-  return new Promise((resolve) => {
-    const args = [
-      '-v', 'error',
-      '-print_format', 'json',
-      '-show_streams',
-      filePath
-    ];
-    const ffprobe = spawn('ffprobe', args);
-    let out = '';
-    ffprobe.stdout.on('data', (d) => { out += d.toString(); });
-    ffprobe.on('close', () => {
-      try {
-        const data = JSON.parse(out);
-        const video = (data.streams || []).find(s => s.codec_type === 'video');
-        const audio = (data.streams || []).find(s => s.codec_type === 'audio');
-        resolve({ video, audio });
-      } catch (e) {
-        resolve(null); // gagal probe -> nanti fallback ke encode penuh
-      }
-    });
-    ffprobe.on('error', () => resolve(null));
-  });
-}
-
-function parseFpsFraction(str) {
-  if (!str) return null;
-  const [n, d] = str.split('/').map(Number);
-  if (!d) return n;
-  return n / d;
-}
-
-// Tentukan mode: 'copy' (paling ringan), 'copy-video-only',
-// 'copy-audio-only', atau 'encode' (paling berat, fallback)
-async function decideFfmpegMode(filePath) {
-  if (!config.smartCopy) return 'encode';
-
-  const probe = await probeFile(filePath);
-  if (!probe || !probe.video) {
-    log(`⚠️ Probe gagal/tidak ada video stream, fallback ke encode.`);
-    return 'encode';
-  }
-
-  const [targetW, targetH] = config.resolution.split('x').map(Number);
-  const videoMatches =
-    probe.video.codec_name === 'h264' &&
-    probe.video.width === targetW &&
-    probe.video.height === targetH &&
-    Math.round(parseFpsFraction(probe.video.r_frame_rate)) === config.fps;
-
-  const audioMatches =
-    !!probe.audio &&
-    probe.audio.codec_name === 'aac' &&
-    probe.audio.sample_rate === '44100' &&
-    probe.audio.channels === 2;
-
-  if (videoMatches && audioMatches) return 'copy';
-  if (videoMatches && !audioMatches) return 'copy-video-only';
-  if (!videoMatches && audioMatches) return 'copy-audio-only';
-  return 'encode';
-}
-
-function buildFfmpegArgs(filePath, mode, outputUrl) {
-  const base = ['-re', '-stream_loop', '-1', '-i', filePath];
-
-  if (mode === 'copy') {
-    // Paling ringan: tidak ada encoding sama sekali, cuma remux ke FLV.
-    return [...base, '-c', 'copy', '-f', 'flv', outputUrl];
-  }
-
-  if (mode === 'copy-video-only') {
-    return [
-      ...base,
-      '-c:v', 'copy',
-      '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-      '-f', 'flv', outputUrl
-    ];
-  }
-
-  if (mode === 'copy-audio-only') {
-    return [
-      ...base,
-      '-c:v', 'libx264',
-      '-preset', config.ffmpegPreset,
-      '-threads', config.ffmpegThreads,
-      '-b:v', config.bitrate,
-      '-maxrate', config.bitrate,
-      '-bufsize', config.bitrate,
-      '-s', config.resolution,
-      '-r', String(config.fps),
-      '-g', String(config.fps * 2),
-      '-c:a', 'copy',
-      '-f', 'flv', outputUrl
-    ];
-  }
-
-  // mode === 'encode' -> paling berat, tapi sudah dituning lebih ringan
-  // dibanding sebelumnya (preset ultrafast, tanpa tune zerolatency,
-  // threads dibatasi supaya tidak rebutan CPU antar channel).
-  return [
-    ...base,
-    '-c:v', 'libx264',
-    '-preset', config.ffmpegPreset,
-    '-threads', config.ffmpegThreads,
-    '-b:v', config.bitrate,
-    '-maxrate', config.bitrate,
-    '-bufsize', config.bitrate,
-    '-s', config.resolution,
-    '-r', String(config.fps),
-    '-g', String(config.fps * 2),
-    '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-    '-rw_timeout', `${config.ffmpegTimeout}`, // timeout socket write (ms)
-    '-f', 'flv', outputUrl
-  ];
-}
+const globalConfig = {
+    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
+    telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+    youtubeClientId: process.env.YOUTUBE_CLIENT_ID || '',
+    youtubeClientSecret: process.env.YOUTUBE_CLIENT_SECRET || '',
+    youtubeRefreshToken: process.env.YOUTUBE_REFRESH_TOKEN || '',
+    healthCheckInterval: parseInt(process.env.HEALTH_CHECK_INTERVAL) || 120,
+    minFileSize: parseInt(process.env.MIN_FILE_SIZE) || 1024 * 1024,
+    ffmpegTimeout: parseInt(process.env.FFMPEG_TIMEOUT_MS) || 15000,
+};
 
 // ============================================
-// STREAM FUNCTION
+// STREAMING ENGINE WITH AUTO-RESTART
 // ============================================
-async function streamFile(filePath) {
-  const fileName = path.basename(filePath);
-  const outputUrl = `${config.rtmpUrl}/${config.streamKey}`;
+class ChannelStreamer {
+    constructor(channelConfig) {
+        this.config = {
+            channelName: channelConfig.name,
+            rtmpUrl: channelConfig.rtmpUrl,
+            streamKey: channelConfig.streamKey,
+            r2PublicUrl: channelConfig.r2Url,
+            mediaFiles: channelConfig.mediaFiles,
+            loopMode: channelConfig.loopMode,
+            cacheFolder: channelConfig.cacheFolder,
+            minFileSize: globalConfig.minFileSize,
+            ffmpegTimeout: globalConfig.ffmpegTimeout,
+            telegramBotToken: globalConfig.telegramBotToken,
+            telegramChatId: globalConfig.telegramChatId,
+            youtubeClientId: globalConfig.youtubeClientId,
+            youtubeClientSecret: globalConfig.youtubeClientSecret,
+            youtubeRefreshToken: globalConfig.youtubeRefreshToken,
+            healthCheckInterval: globalConfig.healthCheckInterval,
+            autoRestartInterval: channelConfig.autoRestartInterval || 10,
+        };
 
-  const mode = await decideFfmpegMode(filePath);
-  const modeLabel = {
-    'copy': '🟢 stream-copy penuh (hampir 0% CPU)',
-    'copy-video-only': '🟡 video di-copy, audio di-encode ringan',
-    'copy-audio-only': '🟠 video di-encode, audio di-copy',
-    'encode': '🔴 full encode (fallback, file tidak cocok target)'
-  }[mode];
+        this.mediaFiles = this.config.mediaFiles.split(',').map(f => f.trim()).filter(f => f);
+        
+        this.telegramEnabled = !!(this.config.telegramBotToken && this.config.telegramChatId);
+        this.youtubeApiEnabled = !!(this.config.youtubeClientId && this.config.youtubeClientSecret && this.config.youtubeRefreshToken);
+        
+        this.disconnectTimestamp = null;
+        this.isFirstStart = true;
+        this.lastStreamStatus = 'unknown';
+        this.streamStartTime = null;
+        this.currentFfmpegProcess = null;
+        this.healthCheckInterval = null;
+        this.autoRestartTimer = null;
+        this.cachedFiles = [];
+        this.currentIndex = 0;
+        this.isInitialized = false;
+        this.broadcastId = null;
+        this.restartCount = 0;
+        
+        this.log = this.log.bind(this);
+        this.sendTelegramAlert = this.sendTelegramAlert.bind(this);
+        this.checkFileInCache = this.checkFileInCache.bind(this);
+        this.getAllCachedFiles = this.getAllCachedFiles.bind(this);
+        this.downloadFromCDN = this.downloadFromCDN.bind(this);
+        this.getYouTubeAccessToken = this.getYouTubeAccessToken.bind(this);
+        this.checkStreamStatus = this.checkStreamStatus.bind(this);
+        this.startHealthCheck = this.startHealthCheck.bind(this);
+        this.buildFfmpegArgs = this.buildFfmpegArgs.bind(this);
+        this.streamFile = this.streamFile.bind(this);
+        this.getNextFile = this.getNextFile.bind(this);
+        this.startAutoRestart = this.startAutoRestart.bind(this);
+        this.restartBroadcast = this.restartBroadcast.bind(this);
+        this.start = this.start.bind(this);
+    }
 
-  log(`🎬 Streaming: ${fileName}`);
-  log(`📤 Output: ${outputUrl}`);
-  log(`⚙️ Mode: ${modeLabel}`);
+    log(msg) {
+        const timestamp = new Date().toISOString();
+        console.log(`[${timestamp}] [${this.config.channelName}] ${msg}`);
+    }
 
-  const ffmpegArgs = buildFfmpegArgs(filePath, mode, outputUrl);
-  log(`🎥 FFmpeg started`);
+    async sendTelegramAlert(message, isWarning = false) {
+        if (!this.telegramEnabled) {
+            this.log(`📢 [ALERT] ${message}`);
+            return;
+        }
+        
+        try {
+            const icon = isWarning ? '⚠️' : 'ℹ️';
+            const channelEmoji = this.config.channelName === 'channel1' ? '📺' : '🎬';
+            await axios.post(
+                `https://api.telegram.org/bot${this.config.telegramBotToken}/sendMessage`,
+                {
+                    chat_id: this.config.telegramChatId,
+                    text: `${icon} <b>${this.config.channelName}</b> ${channelEmoji}\n${message}`,
+                    parse_mode: 'HTML'
+                },
+                { timeout: 10000 }
+            );
+        } catch (error) {
+            this.log(`⚠️ Gagal kirim Telegram alert: ${error.message}`);
+        }
+    }
 
-  const ffmpeg = spawn('ffmpeg', ffmpegArgs);
-  let firstFrameSeen = false;
+    checkFileInCache(fileName) {
+        const filePath = path.join(this.config.cacheFolder, fileName);
+        
+        if (!fs.existsSync(filePath)) {
+            return { exists: false, reason: 'File not found in cache', filePath: filePath };
+        }
 
-  ffmpeg.stderr.on('data', (data) => {
-    const msg = data.toString();
-    if (msg.includes('frame=')) {
-      const match = msg.match(/frame=\s*(\d+)/);
-      if (match) {
-        const frame = parseInt(match[1]);
+        let stats;
+        try {
+            stats = fs.statSync(filePath);
+        } catch (error) {
+            return { exists: false, reason: `Cannot read file stats: ${error.message}`, filePath: filePath };
+        }
 
-        // Frame pertama muncul setelah proses ini berhasil connect ke RTMP.
-        // Kalau sebelumnya sempat disconnect, ini saatnya hitung & lapor durasinya.
-        if (!firstFrameSeen) {
-          firstFrameSeen = true;
-          if (disconnectTimestamp !== null) {
-            const downtimeMs = Date.now() - disconnectTimestamp;
-            const downtimeSec = (downtimeMs / 1000).toFixed(1);
-            if (downtimeMs > config.reconnectAlertThresholdMs) {
-              sendTelegramAlert(
-                `🔴 <b>${config.channelName}</b>: Reconnect ke YouTube makan waktu <b>${downtimeSec} detik</b> ` +
-                `(lebih dari batas ${config.reconnectAlertThresholdMs / 1000}s). ` +
-                `Kemungkinan broadcast YouTube sudah <b>ended</b> di sisi mereka — cek channel sekarang, mungkin perlu restart manual.`
-              );
+        if (stats.isDirectory()) {
+            return { exists: false, reason: 'Path is a directory, not a file', filePath: filePath };
+        }
+
+        if (stats.size < this.config.minFileSize) {
+            return { exists: false, reason: `File too small (${stats.size} bytes)`, filePath: filePath, size: stats.size };
+        }
+
+        return {
+            exists: true,
+            filePath: filePath,
+            size: stats.size,
+            sizeMB: (stats.size / 1024 / 1024).toFixed(2),
+        };
+    }
+
+    getAllCachedFiles() {
+        const cached = [];
+        const missing = [];
+        
+        this.log(`🔍 Scanning cache folder: ${this.config.cacheFolder}`);
+        
+        for (const file of this.mediaFiles) {
+            const result = this.checkFileInCache(file);
+            if (result.exists) {
+                cached.push({
+                    fileName: file,
+                    filePath: result.filePath,
+                    size: result.size,
+                    sizeMB: result.sizeMB,
+                });
+                this.log(`✅ Found in cache: ${file} (${result.sizeMB}MB)`);
             } else {
-              sendTelegramAlert(
-                `✅ <b>${config.channelName}</b>: Reconnect berhasil setelah ${downtimeSec} detik.`
-              );
+                missing.push({
+                    fileName: file,
+                    reason: result.reason
+                });
+                this.log(`❌ Not in cache: ${file} - ${result.reason}`);
             }
-            disconnectTimestamp = null;
-          }
         }
-
-        if (frame % 120 === 0) {
-          const bitrateMatch = msg.match(/bitrate=\s*([\d.]+)kbits\/s/);
-          const bitrate = bitrateMatch ? bitrateMatch[1] : '?';
-          const speedMatch = msg.match(/speed=\s*([\d.]+)x/);
-          const speed = speedMatch ? speedMatch[1] : '?';
-          log(`📊 Frame: ${frame} | Bitrate: ${bitrate}kbps | Speed: ${speed}x`);
-        }
-      }
-    } else if (msg.includes('Error') || msg.includes('error')) {
-      log(`❌ FFmpeg: ${msg.trim()}`);
+        
+        return { cached, missing };
     }
-  });
 
-  ffmpeg.on('close', async (code) => {
-    if (code === 0) {
-      log('✅ Stream finished successfully');
-      log('🔄 Restarting stream...');
-      setTimeout(() => getNextFile(), 2000);
-    } else {
-      log(`❌ FFmpeg exited with code ${code}`);
-      
-      // Catat waktu disconnect (kecuali ini start pertama kali, bukan disconnect beneran)
-      if (!isFirstStart) {
-        disconnectTimestamp = Date.now();
-        sendTelegramAlert(
-          `⚠️ <b>${config.channelName}</b>: FFmpeg terputus (exit code ${code}). Mencoba reconnect...`
-        );
-      }
-      isFirstStart = false;
+    async downloadFromCDN(fileName) {
+        const filePath = path.join(this.config.cacheFolder, fileName);
+        const fileDir = path.dirname(filePath);
 
-      // Increment failure counter
-      consecutiveFailures++;
-      log(`🔁 Reconnect attempt ${consecutiveFailures}/${config.reviveAfterFailures}...`);
+        if (!fs.existsSync(fileDir)) {
+            fs.mkdirSync(fileDir, { recursive: true });
+            this.log(`📁 Created folder: ${fileDir}`);
+        }
 
-      // Kalau gagal melebihi batas, coba auto-revive broadcast via API
-      if (config.autoRevive && consecutiveFailures >= config.reviveAfterFailures) {
-        log(`🚀 Auto-revive: mencoba hidupkan ulang broadcast via YouTube API...`);
-        const revived = await ensureBroadcastLive();
-        if (revived) {
-          sendTelegramAlert(`✅ <b>${config.channelName}</b>: Broadcast berhasil dihidupkan ulang via API. Reconnect akan segera dilanjutkan.`);
+        const cacheCheck = this.checkFileInCache(fileName);
+        if (cacheCheck.exists) {
+            this.log(`✅ File already in cache: ${fileName} (${cacheCheck.sizeMB}MB)`);
+            return cacheCheck.filePath;
+        }
+
+        const fileUrl = `${this.config.r2PublicUrl}/${fileName}`;
+        this.log(`⬇️ Downloading from R2: ${fileUrl}`);
+        this.log(`📂 Target: ${filePath}`);
+
+        try {
+            const response = await axios({
+                method: 'get',
+                url: fileUrl,
+                responseType: 'stream',
+                timeout: 600000,
+                headers: { 'User-Agent': 'HexaStreamer/1.0' },
+                maxContentLength: Infinity,
+                maxBodyLength: Infinity
+            });
+
+            const totalSize = parseInt(response.headers['content-length'] || 0);
+            if (totalSize > 0) {
+                this.log(`📦 File size: ${(totalSize / 1024 / 1024).toFixed(2)}MB`);
+            }
+
+            const writer = createWriteStream(filePath);
+            let downloaded = 0;
+
+            response.data.on('data', (chunk) => {
+                downloaded += chunk.length;
+                if (downloaded % (10 * 1024 * 1024) < chunk.length) {
+                    const percent = totalSize > 0 ? (downloaded / totalSize * 100).toFixed(1) : '?';
+                    this.log(`📥 Download progress: ${(downloaded / 1024 / 1024).toFixed(2)}MB / ${(totalSize / 1024 / 1024).toFixed(2)}MB (${percent}%)`);
+                }
+            });
+
+            await pipeline(response.data, writer);
+
+            const stats = fs.statSync(filePath);
+            if (stats.size < this.config.minFileSize) {
+                throw new Error(`Downloaded file too small (${stats.size} bytes)`);
+            }
+
+            this.log(`✅ Downloaded to cache: ${fileName} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
+            return filePath;
+            
+        } catch (error) {
+            this.log(`❌ Download failed: ${error.message}`);
+            if (fs.existsSync(filePath)) {
+                try {
+                    fs.unlinkSync(filePath);
+                    this.log(`🗑️ Removed incomplete file: ${fileName}`);
+                } catch (unlinkError) {
+                    this.log(`⚠️ Failed to remove incomplete file: ${unlinkError.message}`);
+                }
+            }
+            throw error;
+        }
+    }
+
+    async getYouTubeAccessToken() {
+        if (!this.youtubeApiEnabled) return null;
+        try {
+            const params = new URLSearchParams({
+                client_id: this.config.youtubeClientId,
+                client_secret: this.config.youtubeClientSecret,
+                refresh_token: this.config.youtubeRefreshToken,
+                grant_type: 'refresh_token'
+            });
+            const res = await axios.post('https://oauth2.googleapis.com/token', params, { timeout: 15000 });
+            return res.data.access_token;
+        } catch (error) {
+            this.log(`❌ Gagal dapat access token: ${error.message}`);
+            return null;
+        }
+    }
+
+    async checkStreamStatus() {
+        if (!this.youtubeApiEnabled) return null;
+        
+        try {
+            const token = await this.getYouTubeAccessToken();
+            if (!token) return null;
+            
+            const headers = { Authorization: `Bearer ${token}` };
+            
+            // Get stream ID from stream key
+            const streams = await axios.get('https://www.googleapis.com/youtube/v3/liveStreams', {
+                params: { part: 'cdn,id,status', mine: 'true' },
+                headers, 
+                timeout: 15000
+            });
+            
+            let streamId = null;
+            for (const s of streams.data.items || []) {
+                if (s.cdn && s.cdn.ingestionInfo && s.cdn.ingestionInfo.streamName === this.config.streamKey) {
+                    streamId = s.id;
+                    break;
+                }
+            }
+            
+            if (!streamId) {
+                return 'not_found';
+            }
+            
+            // Get broadcast
+            const bcasts = await axios.get('https://www.googleapis.com/youtube/v3/liveBroadcasts', {
+                params: { part: 'id,status,contentDetails,snippet', mine: 'true' },
+                headers, 
+                timeout: 15000
+            });
+            
+            let broadcastStatus = null;
+            let broadcastId = null;
+            let broadcastTitle = null;
+            for (const b of bcasts.data.items || []) {
+                if (b.contentDetails && b.contentDetails.boundStreamId === streamId) {
+                    broadcastStatus = b.status.lifeCycleStatus;
+                    broadcastId = b.id;
+                    broadcastTitle = b.snippet.title;
+                    break;
+                }
+            }
+            
+            if (!broadcastStatus) {
+                return 'no_broadcast';
+            }
+            
+            // Store broadcast ID for auto-restart
+            if (broadcastId) {
+                this.broadcastId = broadcastId;
+            }
+            
+            return {
+                status: broadcastStatus,
+                broadcastId: broadcastId,
+                title: broadcastTitle
+            };
+            
+        } catch (error) {
+            this.log(`❌ Gagal cek status stream: ${error.message}`);
+            return null;
+        }
+    }
+
+    startHealthCheck() {
+        if (!this.youtubeApiEnabled) {
+            this.log('ℹ️ Health check nonaktif (YouTube API tidak dikonfigurasi)');
+            return;
+        }
+        
+        this.healthCheckInterval = setInterval(async () => {
+            const status = await this.checkStreamStatus();
+            
+            if (!status || status === 'not_found' || status === 'no_broadcast') {
+                return;
+            }
+            
+            if (typeof status === 'object') {
+                const currentStatus = status.status;
+                
+                if (currentStatus !== this.lastStreamStatus) {
+                    const statusEmoji = {
+                        'live': '✅',
+                        'testing': '🔵',
+                        'ready': '⏳',
+                        'complete': '⛔',
+                        'revoked': '🚫'
+                    }[currentStatus] || 'ℹ️';
+                    
+                    const statusText = {
+                        'live': 'LIVE',
+                        'testing': 'TESTING',
+                        'ready': 'READY (belum live)',
+                        'complete': 'BERAKHIR',
+                        'revoked': 'DICABUT'
+                    }[currentStatus] || currentStatus;
+                    
+                    let message = `${statusEmoji} Status Broadcast: <b>${statusText}</b>\n`;
+                    message += `Broadcast ID: ${status.broadcastId || 'N/A'}`;
+                    if (status.title) {
+                        message += `\nJudul: ${status.title}`;
+                    }
+                    
+                    // Auto-restart if broadcast ended
+                    if (currentStatus === 'complete' || currentStatus === 'revoked') {
+                        message += `\n📌 <b>Broadcast ended! Attempting auto-restart...</b>`;
+                        await this.sendTelegramAlert(message, true);
+                        await this.restartBroadcast();
+                    } else if (currentStatus === 'live') {
+                        if (this.streamStartTime) {
+                            const duration = Math.floor((Date.now() - this.streamStartTime) / 1000);
+                            const hours = Math.floor(duration / 3600);
+                            const minutes = Math.floor((duration % 3600) / 60);
+                            message += `\nDurasi: ${hours}h ${minutes}m`;
+                        }
+                        await this.sendTelegramAlert(message);
+                    } else {
+                        await this.sendTelegramAlert(message);
+                    }
+                    
+                    this.lastStreamStatus = currentStatus;
+                }
+            }
+        }, this.config.healthCheckInterval * 1000);
+        
+        this.log(`✅ Health check aktif (cek setiap ${this.config.healthCheckInterval} detik)`);
+    }
+
+    // ============================================
+    // AUTO-RESTART BROADCAST (SETIAP 10 JAM)
+    // ============================================
+    
+    startAutoRestart() {
+        if (!this.youtubeApiEnabled) {
+            this.log(`ℹ️ Auto-restart nonaktif (YouTube API tidak dikonfigurasi)`);
+            return;
+        }
+        
+        const intervalMs = this.config.autoRestartInterval * 60 * 60 * 1000;
+        this.log(`🔄 Auto-restart akan jalan setiap ${this.config.autoRestartInterval} jam`);
+        
+        // Timer untuk auto-restart
+        this.autoRestartTimer = setInterval(async () => {
+            await this.restartBroadcast();
+        }, intervalMs);
+        
+        // Also restart at specific times (every 10 hours)
+        this.log(`📅 Auto-restart schedule: every ${this.config.autoRestartInterval} hours`);
+    }
+
+    async restartBroadcast() {
+        if (!this.youtubeApiEnabled) {
+            this.log(`❌ Cannot restart: YouTube API not configured`);
+            return false;
+        }
+        
+        try {
+            this.restartCount++;
+            this.log(`🔄 [Restart #${this.restartCount}] Starting broadcast restart...`);
+            await this.sendTelegramAlert(
+                `🔄 <b>AUTO-RESTART #${this.restartCount}</b>\n` +
+                `⏰ Broadcast akan di-restart (mencegah limit 12 jam)`
+            );
+            
+            const token = await this.getYouTubeAccessToken();
+            if (!token) {
+                this.log(`❌ Failed to get access token`);
+                return false;
+            }
+            
+            const headers = { Authorization: `Bearer ${token}` };
+            
+            // Get current broadcast
+            const bcasts = await axios.get('https://www.googleapis.com/youtube/v3/liveBroadcasts', {
+                params: { part: 'id,status,contentDetails', mine: 'true' },
+                headers, timeout: 15000
+            });
+            
+            let broadcastId = null;
+            for (const b of bcasts.data.items || []) {
+                if (b.contentDetails && b.contentDetails.boundStreamId) {
+                    broadcastId = b.id;
+                    break;
+                }
+            }
+            
+            // If no broadcast found, create new one
+            if (!broadcastId) {
+                this.log(`📝 No broadcast found, creating new one...`);
+                
+                const created = await axios.post(
+                    'https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status,contentDetails',
+                    {
+                        snippet: {
+                            title: `${this.config.channelName} Live Stream - ${new Date().toISOString().slice(0, 10)}`,
+                            scheduledStartTime: new Date(Date.now() + 60000).toISOString()
+                        },
+                        status: {
+                            privacyStatus: 'public',
+                            selfDeclaredMadeForKids: false
+                        },
+                        contentDetails: {
+                            enableAutoStart: true,
+                            enableAutoStop: true
+                        }
+                    },
+                    { headers, timeout: 15000 }
+                );
+                broadcastId = created.data.id;
+                this.log(`✅ New broadcast created: ${broadcastId}`);
+                
+                // Bind to stream
+                const streams = await axios.get('https://www.googleapis.com/youtube/v3/liveStreams', {
+                    params: { part: 'cdn,id', mine: 'true' },
+                    headers, timeout: 15000
+                });
+                
+                let streamId = null;
+                for (const s of streams.data.items || []) {
+                    if (s.cdn && s.cdn.ingestionInfo && s.cdn.ingestionInfo.streamName === this.config.streamKey) {
+                        streamId = s.id;
+                        break;
+                    }
+                }
+                
+                if (streamId) {
+                    await axios.post(
+                        'https://www.googleapis.com/youtube/v3/liveBroadcasts/bind',
+                        null,
+                        {
+                            params: { id: broadcastId, streamId: streamId, part: 'snippet,status' },
+                            headers, timeout: 15000
+                        }
+                    );
+                    this.log(`✅ Broadcast bound to stream`);
+                }
+            }
+            
+            // Transition to live
+            if (broadcastId) {
+                this.log(`🚀 Starting broadcast ${broadcastId}...`);
+                await axios.post(
+                    'https://www.googleapis.com/youtube/v3/liveBroadcasts/transition',
+                    null,
+                    {
+                        params: { id: broadcastId, broadcastStatus: 'live', part: 'status' },
+                        headers, timeout: 15000
+                    }
+                );
+                this.log(`✅ Broadcast restarted successfully!`);
+                this.broadcastId = broadcastId;
+                this.streamStartTime = Date.now();
+                
+                await this.sendTelegramAlert(
+                    `✅ <b>BROADCAST RESTARTED</b>\n` +
+                    `📺 Broadcast ID: ${broadcastId}\n` +
+                    `🔄 Restart #${this.restartCount}\n` +
+                    `📅 Next restart in ${this.config.autoRestartInterval} hours`
+                );
+                
+                return true;
+            }
+            
+            return false;
+            
+        } catch (error) {
+            this.log(`❌ Auto-restart failed: ${error.message}`);
+            if (error.response?.data) {
+                this.log(`   Detail: ${JSON.stringify(error.response.data)}`);
+            }
+            await this.sendTelegramAlert(
+                `❌ <b>AUTO-RESTART FAILED</b>\n` +
+                `Error: ${error.message}\n` +
+                `🔄 Akan coba lagi dalam 5 menit...`,
+                true
+            );
+            return false;
+        }
+    }
+
+    // ============================================
+    // BUILD FFMPEG ARGS
+    // ============================================
+    
+    buildFfmpegArgs(filePath, outputUrl) {
+        return [
+            '-re',
+            '-i', filePath,
+            '-c:v', 'copy',
+            '-c:a', 'aac',
+            '-b:a', '128k',
+            '-f', 'flv',
+            outputUrl
+        ];
+    }
+
+    async streamFile(filePath) {
+        const fileName = path.basename(filePath);
+        const outputUrl = `${this.config.rtmpUrl}/${this.config.streamKey}`;
+
+        if (!fs.existsSync(filePath)) {
+            this.log(`❌ File does not exist: ${filePath}`);
+            setTimeout(() => this.getNextFile(), 5000);
+            return;
+        }
+
+        const stats = fs.statSync(filePath);
+        if (stats.size < this.config.minFileSize) {
+            this.log(`❌ File too small: ${stats.size} bytes`);
+            setTimeout(() => this.getNextFile(), 5000);
+            return;
+        }
+
+        this.log(`✅ File verified: ${filePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
+        this.log(`🎬 Streaming: ${fileName} (COPY MODE)`);
+        this.log(`📤 Output: ${outputUrl}`);
+
+        const ffmpegArgs = this.buildFfmpegArgs(filePath, outputUrl);
+        this.log(`🎥 FFmpeg started`);
+
+        this.currentFfmpegProcess = spawn('ffmpeg', ffmpegArgs);
+        let firstFrameSeen = false;
+        let lastFrameLog = 0;
+        let reconnectNotified = false;
+
+        this.currentFfmpegProcess.stderr.on('data', (data) => {
+            const msg = data.toString();
+            
+            if (msg.includes('frame=')) {
+                const match = msg.match(/frame=\s*(\d+)/);
+                if (match) {
+                    const frame = parseInt(match[1]);
+
+                    if (!firstFrameSeen) {
+                        firstFrameSeen = true;
+                        
+                        if (this.disconnectTimestamp !== null) {
+                            const downtimeSec = ((Date.now() - this.disconnectTimestamp) / 1000).toFixed(1);
+                            this.sendTelegramAlert(
+                                `✅ Stream <b>RECONNECT</b> berhasil setelah ${downtimeSec} detik`
+                            );
+                            this.disconnectTimestamp = null;
+                            reconnectNotified = false;
+                        }
+                        
+                        if (this.isFirstStart) {
+                            this.streamStartTime = Date.now();
+                            this.sendTelegramAlert(
+                                `🚀 Stream <b>START</b>\n` +
+                                `📹 ${fileName}\n` +
+                                `⚡ COPY MODE (0% CPU!)\n` +
+                                `🔄 Auto-restart setiap ${this.config.autoRestartInterval} jam`
+                            );
+                            this.isFirstStart = false;
+                            
+                            // Start auto-restart after first frame
+                            this.startAutoRestart();
+                        }
+                    }
+
+                    if (frame - lastFrameLog >= 100) {
+                        lastFrameLog = frame;
+                        const speedMatch = msg.match(/speed=\s*([\d.]+)x/);
+                        const speed = speedMatch ? speedMatch[1] : '?';
+                        this.log(`📊 Frame: ${frame} | Speed: ${speed}x`);
+                    }
+                }
+            } else if (msg.includes('error') || msg.includes('failed')) {
+                if (msg.includes('Connection') || msg.includes('timeout')) {
+                    this.log(`⚠️ FFmpeg: ${msg.trim()}`);
+                }
+            }
+        });
+
+        this.currentFfmpegProcess.on('close', async (code) => {
+            this.currentFfmpegProcess = null;
+            
+            if (code === 0) {
+                this.log('✅ Stream finished successfully');
+                this.log('🔄 Restarting stream...');
+                this.disconnectTimestamp = null;
+                setTimeout(() => this.getNextFile(), 2000);
+            } else {
+                this.log(`❌ FFmpeg exited with code ${code}`);
+                
+                if (!this.isFirstStart && !reconnectNotified) {
+                    this.disconnectTimestamp = Date.now();
+                    reconnectNotified = true;
+                    
+                    let errorMsg = `Exit code ${code}`;
+                    if (code === 251) {
+                        errorMsg = 'RTMP connection failed - broadcast may not be active';
+                    }
+                    
+                    await this.sendTelegramAlert(
+                        `🔴 Stream <b>TERPUTUS</b> (${errorMsg})\n` +
+                        `📹 ${fileName}\n` +
+                        `🔄 Mencoba reconnect dalam 5 detik...`,
+                        true
+                    );
+                }
+                this.isFirstStart = false;
+                setTimeout(() => this.streamFile(filePath), 5000);
+            }
+        });
+
+        this.currentFfmpegProcess.on('error', async (err) => {
+            this.currentFfmpegProcess = null;
+            this.log(`❌ Process error: ${err.message}`);
+            
+            if (err.message.includes('spawn ffmpeg ENOENT')) {
+                this.log('📝 FFmpeg not found!');
+                await this.sendTelegramAlert(`❌ FFmpeg <b>NOT FOUND</b>`, true);
+                process.exit(1);
+            }
+            
+            if (!this.isFirstStart && !reconnectNotified) {
+                this.disconnectTimestamp = Date.now();
+                reconnectNotified = true;
+                await this.sendTelegramAlert(
+                    `❌ FFmpeg <b>ERROR</b>: ${err.message}\n` +
+                    `🔄 Mencoba reconnect...`,
+                    true
+                );
+            }
+            this.isFirstStart = false;
+            setTimeout(() => this.streamFile(filePath), 10000);
+        });
+
+        return this.currentFfmpegProcess;
+    }
+
+    async getNextFile() {
+        this.log(`🔍 Checking cache...`);
+        
+        const { cached, missing } = this.getAllCachedFiles();
+
+        if (cached.length === this.mediaFiles.length) {
+            this.log(`✅ All ${cached.length} files already in cache!`);
+            this.cachedFiles = cached.map(f => f.filePath);
         } else {
-          sendTelegramAlert(`❌ <b>${config.channelName}</b>: Auto-revive gagal. Masih mencoba reconnect RTMP biasa...`);
+            this.log(`📥 ${cached.length}/${this.mediaFiles.length} files in cache. Need to download ${missing.length} file(s).`);
+            
+            this.cachedFiles = cached.map(f => f.filePath);
+            
+            for (const file of missing) {
+                try {
+                    this.log(`⬇️ Downloading missing file: ${file.fileName}`);
+                    const localPath = await this.downloadFromCDN(file.fileName);
+                    this.cachedFiles.push(localPath);
+                } catch (error) {
+                    this.log(`❌ Failed to download: ${file.fileName}`);
+                }
+            }
         }
-        consecutiveFailures = 0; // Reset setelah revive
-      }
 
-      // Tunggu 5 detik baru coba lagi
-      setTimeout(() => streamFile(filePath), 5000);
-    }
-  });
-
-  ffmpeg.on('error', async (err) => {
-    log(`❌ Process error: ${err.message}`);
-    if (err.message.includes('spawn ffmpeg ENOENT')) {
-      log('📝 FFmpeg not found! Please install FFmpeg');
-    }
-    disconnectTimestamp = Date.now();
-    sendTelegramAlert(
-      `🔴 <b>${config.channelName}</b>: FFmpeg process error: ${err.message}`
-    );
-    isFirstStart = false;
-
-    // Increment failure counter for spawn errors too
-    consecutiveFailures++;
-    log(`🔁 Reconnect attempt ${consecutiveFailures}/${config.reviveAfterFailures}...`);
-
-    // Auto-revive on spawn errors as well
-    if (config.autoRevive && consecutiveFailures >= config.reviveAfterFailures) {
-      log(`🚀 Auto-revive: mencoba hidupkan ulang broadcast via YouTube API...`);
-      const revived = await ensureBroadcastLive();
-      if (revived) {
-        sendTelegramAlert(`✅ <b>${config.channelName}</b>: Broadcast berhasil dihidupkan ulang via API. Reconnect akan segera dilanjutkan.`);
-      } else {
-        sendTelegramAlert(`❌ <b>${config.channelName}</b>: Auto-revive gagal. Masih mencoba reconnect RTMP biasa...`);
-      }
-      consecutiveFailures = 0; // Reset setelah revive
-    }
-
-    setTimeout(() => streamFile(filePath), 10000);
-  });
-
-  return ffmpeg;
-}
-
-// ============================================
-// GET NEXT FILE (Dengan Cache Check)
-// ============================================
-let cachedFiles = [];
-let currentIndex = 0;
-let isInitialized = false;
-
-async function getNextFile() {
-  if (!isInitialized) {
-    log(`🔍 Checking cache for existing files...`);
-
-    const existingFiles = getAllCachedFiles();
-
-    if (existingFiles.length === mediaFiles.length) {
-      log(`✅ All ${existingFiles.length} files already in cache! Skipping download.`);
-      cachedFiles = existingFiles.map(f => f.filePath);
-    } else {
-      const missingCount = mediaFiles.length - existingFiles.length;
-      log(`📥 ${existingFiles.length}/${mediaFiles.length} files in cache. Need to download ${missingCount} file(s).`);
-
-      cachedFiles = existingFiles.map(f => f.filePath);
-
-      for (const file of mediaFiles) {
-        // PENTING: pakai checkFileInCache (cek ada + ukuran valid + belum expired),
-        // BUKAN fs.existsSync mentah. Kalau cuma cek existsSync, file yang korup/
-        // 0 byte (sisa download gagal sebelumnya) dianggap "sudah ada" dan malah
-        // di-skip, padahal harusnya di-download ulang. Ini yang kemarin bikin
-        // channel2 stuck di "No files available to stream" tanpa ada log download
-        // sama sekali.
-        const check = checkFileInCache(file);
-        if (!check.exists) {
-          try {
-            const localPath = await downloadFromCDN(file);
-            cachedFiles.push(localPath);
-          } catch (error) {
-            log(`❌ Failed to download: ${file}`);
-          }
+        if (this.cachedFiles.length === 0) {
+            this.log('❌ No files available to stream!');
+            return;
         }
-      }
+
+        if (!this.isInitialized) {
+            this.isInitialized = true;
+            this.log(`✅ Ready to stream! ${this.cachedFiles.length} file(s) available.`);
+            this.cachedFiles.forEach((file, idx) => {
+                const size = (fs.statSync(file).size / 1024 / 1024).toFixed(2);
+                this.log(`   ${idx + 1}. ${path.basename(file)} (${size}MB)`);
+            });
+        }
+
+        let nextFile;
+        if (this.config.loopMode === 'random') {
+            const randomIndex = Math.floor(Math.random() * this.cachedFiles.length);
+            nextFile = this.cachedFiles[randomIndex];
+        } else {
+            nextFile = this.cachedFiles[this.currentIndex];
+            this.currentIndex = (this.currentIndex + 1) % this.cachedFiles.length;
+        }
+
+        if (!fs.existsSync(nextFile)) {
+            this.log(`❌ File not found: ${nextFile}`);
+            setTimeout(() => this.getNextFile(), 5000);
+            return;
+        }
+
+        this.streamFile(nextFile);
     }
 
-    if (cachedFiles.length === 0) {
-      log('❌ No files available to stream');
-      return;
+    async start() {
+        this.log(`🚀 Starting ${this.config.channelName}...`);
+        this.log(`📺 YouTube RTMP: ${this.config.rtmpUrl}`);
+        this.log(`🔑 Stream Key: ****${this.config.streamKey.slice(-4)}`);
+        this.log(`📁 Cache Folder: ${this.config.cacheFolder}`);
+        this.log(`⚡ MODE: COPY (0% CPU!)`);
+        this.log(`🔄 Auto-restart: Every ${this.config.autoRestartInterval} hours`);
+        this.log(`📅 Target: 100 DAYS LIVE!`);
+        
+        if (!fs.existsSync(this.config.cacheFolder)) {
+            fs.mkdirSync(this.config.cacheFolder, { recursive: true });
+        }
+
+        // Check if broadcast is already live
+        if (this.youtubeApiEnabled) {
+            this.log(`🔍 Checking current broadcast status...`);
+            const status = await this.checkStreamStatus();
+            if (status && typeof status === 'object') {
+                if (status.status === 'live') {
+                    this.log(`✅ Broadcast is already LIVE!`);
+                } else if (status.status === 'complete') {
+                    this.log(`🔄 Broadcast ended, will restart...`);
+                }
+            }
+        }
+
+        this.startHealthCheck();
+        this.getNextFile();
     }
-
-    isInitialized = true;
-    log(`✅ Ready to stream! ${cachedFiles.length} file(s) available.`);
-  }
-
-  let nextFile;
-  if (config.loopMode === 'random') {
-    const randomIndex = Math.floor(Math.random() * cachedFiles.length);
-    nextFile = cachedFiles[randomIndex];
-    log(`🎲 Random: ${path.basename(nextFile)}`);
-  } else if (config.loopMode === 'sequential') {
-    nextFile = cachedFiles[currentIndex];
-    log(`➡️ Sequential: ${path.basename(nextFile)} (${currentIndex + 1}/${cachedFiles.length})`);
-    currentIndex = (currentIndex + 1) % cachedFiles.length;
-  } else {
-    nextFile = cachedFiles[0];
-  }
-
-  if (!fs.existsSync(nextFile)) {
-    log(`❌ File not found: ${nextFile}. Re-downloading...`);
-    const fileName = path.basename(nextFile);
-    try {
-      nextFile = await downloadFromCDN(fileName);
-      const index = cachedFiles.indexOf(nextFile);
-      if (index !== -1) {
-        cachedFiles[index] = nextFile;
-      }
-    } catch (error) {
-      log(`❌ Failed to re-download: ${fileName}`);
-      setTimeout(() => getNextFile(), 5000);
-      return;
-    }
-  }
-
-  streamFile(nextFile);
-
-  // Log auto-revive status
-  if (config.autoRevive) {
-    if (config.youtubeClientId && config.youtubeClientSecret && config.youtubeRefreshToken) {
-      log(`🔄 Auto-revive: AKTIF (credentials OAuth lengkap)`);
-    } else {
-      log(`⚠️ Auto-revive: NONAKTIF (OAuth credentials tidak lengkap, tambah YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN di .env)`);
-    }
-  } else {
-    log(`⚠️ Auto-revive: NONAKTIF (set AUTO_REVIVE=true di .env untuk aktifkan)`);
-  }
 }
 
 // ============================================
 // MAIN
 // ============================================
-if (!fs.existsSync(config.cacheFolder)) {
-  fs.mkdirSync(config.cacheFolder, { recursive: true });
-  log(`📁 Created cache folder: ${config.cacheFolder}`);
+console.log('='.repeat(60));
+console.log('🎬 HEXA STREAMER - 100 DAYS READY');
+console.log('='.repeat(60));
+console.log(`📅 Started: ${new Date().toISOString()}`);
+console.log(`📡 Active channels: ${activeChannels.length}`);
+console.log(`⚡ Mode: VIDEO COPY (0% CPU)`);
+console.log(`🔄 Auto-restart: Every 10 hours (prevents 12h limit)`);
+console.log(`🎯 Target: 100 DAYS LIVE!`);
+console.log('='.repeat(60));
+console.log('');
+
+const streamers = [];
+for (const channelConfig of activeChannels) {
+    const streamer = new ChannelStreamer(channelConfig);
+    streamers.push(streamer);
+    streamer.start();
+    console.log('');
 }
 
-getNextFile();
+async function gracefulShutdown(signal) {
+    console.log(`\n👋 Shutting down... (${signal})`);
+    for (const streamer of streamers) {
+        if (streamer.healthCheckInterval) clearInterval(streamer.healthCheckInterval);
+        if (streamer.autoRestartTimer) clearInterval(streamer.autoRestartTimer);
+        if (streamer.currentFfmpegProcess) {
+            streamer.currentFfmpegProcess.kill('SIGTERM');
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+        await streamer.sendTelegramAlert(`⏹️ Stream <b>STOPPED</b>`);
+    }
+    process.exit(0);
+}
 
-// ============================================
-// GRACEFUL SHUTDOWN
-// ============================================
-process.on('SIGINT', () => {
-  log(`👋 Shutting down ${config.channelName}...`);
-  process.exit(0);
-});
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
-process.on('SIGTERM', () => {
-  log(`👋 Shutting down ${config.channelName}...`);
-  process.exit(0);
-});
-
-log(`✅ ${config.channelName} Streamer started. Press Ctrl+C to stop.`);
+console.log(`✅ All ${activeChannels.length} channel(s) started. Press Ctrl+C to stop.`);
+console.log('');

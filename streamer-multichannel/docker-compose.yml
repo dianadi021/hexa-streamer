@@ -5,16 +5,40 @@ services:
   #   env_file:
   #     - .env
   #   environment:
+  #     # Konfigurasi dasar
   #     - CHANNEL_NAME=channel1
   #     - YOUTUBE_STREAM_KEY=${CHANNEL1_STREAM_KEY}
   #     - YOUTUBE_RTMP_URL=${CHANNEL1_RTMP_URL}
   #     - CHANNEL_R2_URL=${CHANNEL1_R2_URL}
   #     - MEDIA_FILES=${CHANNEL1_MEDIA_FILES}
   #     - LOOP_MODE=${CHANNEL1_LOOP_MODE}
-  #     - BITRATE=${CHANNEL1_BITRATE}
-  #     - RESOLUTION=${CHANNEL1_RESOLUTION}
-  #     - FPS=${CHANNEL1_FPS}
+      
+  #     # Optimasi streaming
+  #     - BITRATE=${CHANNEL1_BITRATE:-1500k}
+  #     - RESOLUTION=${CHANNEL1_RESOLUTION:-854x480}
+  #     - FPS=${CHANNEL1_FPS:-24}
+  #     - FFMPEG_PRESET=${CHANNEL1_FFMPEG_PRESET:-veryfast}
+  #     - FFMPEG_THREADS=1
+  #     - SMART_COPY=${CHANNEL1_SMART_COPY:-true}
+  #     - FFMPEG_TIMEOUT_MS=10000
+      
+  #     # Cache & File
   #     - CACHE_FOLDER=./cache/channel1
+  #     - CACHE_EXPIRY=86400000
+  #     - MIN_FILE_SIZE=1048576
+      
+  #     # Telegram (dari .env)
+  #     - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+  #     - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      
+  #     # YouTube API Health Check (dari .env)
+  #     - YOUTUBE_CLIENT_ID=${YOUTUBE_CLIENT_ID}
+  #     - YOUTUBE_CLIENT_SECRET=${YOUTUBE_CLIENT_SECRET}
+  #     - YOUTUBE_REFRESH_TOKEN=${YOUTUBE_REFRESH_TOKEN}
+  #     - HEALTH_CHECK_INTERVAL=${HEALTH_CHECK_INTERVAL:-120}
+      
+  #     # Node Environment
+  #     - NODE_ENV=production
   #   volumes:
   #     - ./cache/channel1:/app/cache/channel1
   #     - ./logs/channel1:/app/logs
@@ -22,12 +46,15 @@ services:
   #   restart: unless-stopped
   #   stdin_open: true
   #   tty: true
-  #   # Batasi resource per channel supaya keduanya kebagian jatah
-  #   # dan tidak saling rebutan/starve di 1 CPU / 4GB RAM.
-  #   # Channel1 720p dikasih porsi lebih besar dari channel2 480p.
-  #   cpus: "0.6"
-  #   mem_limit: "1800m"
+  #   # Resource untuk channel1 (720p/480p)
+  #   cpus: "0.5"
+  #   mem_limit: "1500m"
   #   mem_reservation: "512m"
+  #   logging:
+  #     driver: "json-file"
+  #     options:
+  #       max-size: "10m"
+  #       max-file: "3"
 
   stream-channel2:
     build: .
@@ -35,16 +62,40 @@ services:
     env_file:
       - .env
     environment:
+      # Konfigurasi dasar
       - CHANNEL_NAME=channel2
       - YOUTUBE_STREAM_KEY=${CHANNEL2_STREAM_KEY}
       - YOUTUBE_RTMP_URL=${CHANNEL2_RTMP_URL}
       - CHANNEL_R2_URL=${CHANNEL2_R2_URL}
       - MEDIA_FILES=${CHANNEL2_MEDIA_FILES}
       - LOOP_MODE=${CHANNEL2_LOOP_MODE}
-      - BITRATE=${CHANNEL2_BITRATE}
-      - RESOLUTION=${CHANNEL2_RESOLUTION}
-      - FPS=${CHANNEL2_FPS}
+      
+      # Optimasi streaming
+      - BITRATE=${CHANNEL2_BITRATE:-1500k}
+      - RESOLUTION=${CHANNEL2_RESOLUTION:-854x480}
+      - FPS=${CHANNEL2_FPS:-24}
+      - FFMPEG_PRESET=${CHANNEL2_FFMPEG_PRESET:-veryfast}
+      - FFMPEG_THREADS=1
+      - SMART_COPY=${CHANNEL2_SMART_COPY:-true}
+      - FFMPEG_TIMEOUT_MS=10000
+      
+      # Cache & File
       - CACHE_FOLDER=./cache/channel2
+      - CACHE_EXPIRY=86400000
+      - MIN_FILE_SIZE=1048576
+      
+      # Telegram (dari .env)
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      
+      # YouTube API Health Check (dari .env)
+      - YOUTUBE_CLIENT_ID=${YOUTUBE_CLIENT_ID}
+      - YOUTUBE_CLIENT_SECRET=${YOUTUBE_CLIENT_SECRET}
+      - YOUTUBE_REFRESH_TOKEN=${YOUTUBE_REFRESH_TOKEN}
+      - HEALTH_CHECK_INTERVAL=${HEALTH_CHECK_INTERVAL:-120}
+      
+      # Node Environment
+      - NODE_ENV=production
     volumes:
       - ./cache/channel2:/app/cache/channel2
       - ./logs/channel2:/app/logs
@@ -52,6 +103,27 @@ services:
     restart: unless-stopped
     stdin_open: true
     tty: true
+    # Resource untuk channel2 (480p)
     cpus: "0.4"
     mem_limit: "1200m"
     mem_reservation: "384m"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Opsional: Monitoring dengan cAdvisor (untuk lihat resource usage)
+  # monitor:
+  #   image: gcr.io/cadvisor/cadvisor:latest
+  #   container_name: stream-monitor
+  #   ports:
+  #     - "8080:8080"
+  #   volumes:
+  #     - /:/rootfs:ro
+  #     - /var/run:/var/run:ro
+  #     - /sys:/sys:ro
+  #     - /var/lib/docker/:/var/lib/docker:ro
+  #   restart: unless-stopped
+  #   cpus: "0.1"
+  #   mem_limit: "200m"
