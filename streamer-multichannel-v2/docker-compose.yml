@@ -1,0 +1,57 @@
+services:
+  stream-channel2:
+    build: .
+    container_name: stream-channel2
+    env_file:
+      - .env
+    environment:
+      # Konfigurasi dasar
+      - CHANNEL_NAME=channel2
+      - YOUTUBE_STREAM_KEY=${CHANNEL2_STREAM_KEY}
+      - YOUTUBE_RTMP_URL=${CHANNEL2_RTMP_URL}
+      - CHANNEL_R2_URL=${CHANNEL2_R2_URL}
+      - MEDIA_FILES=${CHANNEL2_MEDIA_FILES}
+      - LOOP_MODE=${CHANNEL2_LOOP_MODE}
+      
+      # Optimasi streaming
+      - BITRATE=${CHANNEL2_BITRATE:-1500k}
+      - RESOLUTION=${CHANNEL2_RESOLUTION:-854x480}
+      - FPS=${CHANNEL2_FPS:-24}
+      - FFMPEG_PRESET=${CHANNEL2_FFMPEG_PRESET:-veryfast}
+      - FFMPEG_THREADS=1
+      - SMART_COPY=${CHANNEL2_SMART_COPY:-true}
+      - FFMPEG_TIMEOUT_MS=10000
+      
+      # Cache & File
+      - CACHE_FOLDER=./cache/channel2
+      - CACHE_EXPIRY=86400000
+      - MIN_FILE_SIZE=1048576
+      
+      # Telegram (dari .env)
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      
+      # YouTube API Health Check (dari .env)
+      - YOUTUBE_CLIENT_ID=${YOUTUBE_CLIENT_ID}
+      - YOUTUBE_CLIENT_SECRET=${YOUTUBE_CLIENT_SECRET}
+      - YOUTUBE_REFRESH_TOKEN=${YOUTUBE_REFRESH_TOKEN}
+      - HEALTH_CHECK_INTERVAL=${HEALTH_CHECK_INTERVAL:-120}
+      
+      # Node Environment
+      - NODE_ENV=production
+    volumes:
+      - ./cache/channel2:/app/cache/channel2
+      - ./logs/channel2:/app/logs
+      - ./media:/app/media:ro
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    # Resource untuk channel2 (480p)
+    cpus: "0.4"
+    mem_limit: "1200m"
+    mem_reservation: "384m"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
