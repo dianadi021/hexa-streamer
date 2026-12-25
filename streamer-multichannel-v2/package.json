@@ -4,7 +4,8 @@
   "scripts": {
     "start": "node src/index-multi.js",
     "start:offline": "node src/index-offlinefile.js",
-    "dev": "nodemon src/index-multi.js"
+    "dev": "nodemon src/index-multi.js",
+    "test": "node --test"
   },
   "dependencies": {
     "dotenv": "^16.6.1",

@@ -8,6 +8,9 @@ const axios = require('axios');
 const { createWriteStream } = require('fs');
 const { promisify } = require('util');
 const pipeline = promisify(require('stream').pipeline);
+const { stopProcess } = require('./stop-process');
+
+let isShuttingDown = false;
 
 // ============================================
 // AUTO DETECT ACTIVE CHANNELS
@@ -656,11 +659,12 @@ class ChannelStreamer {
 
         this.log(`✅ File verified: ${filePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
         this.log(`🎬 Streaming: ${fileName} (COPY MODE)`);
-        this.log(`📤 Output: ${outputUrl}`);
+        this.log(`📤 Output: ${this.config.rtmpUrl}/****${this.config.streamKey.slice(-4)}`);
 
         const ffmpegArgs = this.buildFfmpegArgs(filePath, outputUrl);
         this.log(`🎥 FFmpeg started`);
 
+        if (isShuttingDown) return;
         this.currentFfmpegProcess = spawn('ffmpeg', ffmpegArgs);
         let firstFrameSeen = false;
         let lastFrameLog = 0;
@@ -717,6 +721,7 @@ class ChannelStreamer {
 
         this.currentFfmpegProcess.on('close', async (code) => {
             this.currentFfmpegProcess = null;
+            if (isShuttingDown) return;
             
             if (code === 0) {
                 this.log('✅ Stream finished successfully');
@@ -883,16 +888,15 @@ for (const channelConfig of activeChannels) {
 }
 
 async function gracefulShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     console.log(`\n👋 Shutting down... (${signal})`);
-    for (const streamer of streamers) {
+    await Promise.all(streamers.map(async (streamer) => {
         if (streamer.healthCheckInterval) clearInterval(streamer.healthCheckInterval);
         if (streamer.autoRestartTimer) clearInterval(streamer.autoRestartTimer);
-        if (streamer.currentFfmpegProcess) {
-            streamer.currentFfmpegProcess.kill('SIGTERM');
-            await new Promise(resolve => setTimeout(resolve, 1000));
-        }
+        if (streamer.currentFfmpegProcess) await stopProcess(streamer.currentFfmpegProcess);
         await streamer.sendTelegramAlert(`⏹️ Stream <b>STOPPED</b>`);
-    }
+    }));
     process.exit(0);
 }
 
